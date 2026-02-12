@@ -8,24 +8,22 @@ import { homedir } from 'node:os';
 import {
   ClawMemoryDB,
   createEmbeddingProvider,
+  createTextGenerator,
   startMaintenance,
   type MemoryCategory,
   type MemorySource,
 } from '@claw-memory/core';
 
-// Initialize DB
+// Initialize DB — QMD only
 const defaultDir = join(homedir(), '.claw-memory');
 const dbPath = process.env.DB_PATH ?? process.env.CLAW_MEMORY_DB ?? join(defaultDir, 'claw-memory.db');
 mkdirSync(dbPath.substring(0, dbPath.lastIndexOf('/')), { recursive: true });
 
-const providerType = (process.env.CLAW_MEMORY_EMBEDDING ?? process.env.EMBED_PROVIDER ?? 'qmd') as 'qmd' | 'ollama' | 'none';
-const embedding = createEmbeddingProvider(providerType, {
-  qmdPath: process.env.QMD_PATH,
-  ollamaUrl: process.env.OLLAMA_URL,
-  ollamaModel: process.env.OLLAMA_MODEL ?? process.env.EMBED_MODEL,
-});
+const qmdPath = process.env.QMD_PATH;
+const embedding = createEmbeddingProvider(qmdPath);
+const textGen = createTextGenerator(qmdPath);
 
-const db = new ClawMemoryDB(dbPath, embedding, embedding?.dimensions ?? 768);
+const db = new ClawMemoryDB(dbPath, embedding, embedding.dimensions, textGen);
 
 // Start maintenance timer
 startMaintenance(db);

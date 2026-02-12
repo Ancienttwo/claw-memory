@@ -1,12 +1,12 @@
 import { execSync } from 'node:child_process';
-import type { EmbeddingProvider } from './types.js';
+import type { EmbeddingProvider, TextGenerator } from './types.js';
 
 /**
  * QMD-based embedding provider.
  * Uses `qmd embed-text` CLI to generate embeddings locally.
  */
 export class QmdEmbeddingProvider implements EmbeddingProvider {
-  dimensions = 768; // default for QMD's embedding model
+  dimensions = 768;
   private qmdPath: string;
 
   constructor(qmdPath = 'qmd') {
@@ -15,7 +15,6 @@ export class QmdEmbeddingProvider implements EmbeddingProvider {
 
   async generate(text: string): Promise<Float32Array | null> {
     try {
-      // QMD provides embed-text subcommand for generating embeddings
       const sanitized = text.replace(/'/g, "'\\''");
       const result = execSync(
         `${this.qmdPath} embed-text '${sanitized}' --json`,
@@ -39,67 +38,45 @@ export class QmdEmbeddingProvider implements EmbeddingProvider {
 }
 
 /**
- * Ollama-based embedding provider.
- * Calls local Ollama API for embedding generation.
+ * QMD-based text generator.
+ * Uses QMD's query-expansion model for lightweight text generation tasks
+ * like memory consolidation and fact extraction.
  */
-export class OllamaEmbeddingProvider implements EmbeddingProvider {
-  dimensions: number;
-  private url: string;
-  private model: string;
+export class QmdTextGenerator implements TextGenerator {
+  private qmdPath: string;
 
-  constructor(url = 'http://127.0.0.1:11434', model = 'nomic-embed-text', dimensions = 768) {
-    this.url = url;
-    this.model = model;
-    this.dimensions = dimensions;
+  constructor(qmdPath = 'qmd') {
+    this.qmdPath = qmdPath;
   }
 
-  async generate(text: string): Promise<Float32Array | null> {
+  async generate(prompt: string): Promise<string | null> {
     try {
-      const response = await fetch(`${this.url}/api/embed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: this.model, input: text }),
-      });
-
-      if (!response.ok) {
-        console.error(`[claw-memory] Ollama error: ${response.status}`);
-        return null;
-      }
-
-      const data = await response.json() as { embeddings?: number[][] };
-      if (data.embeddings?.[0]) {
-        return new Float32Array(data.embeddings[0]);
-      }
-      return null;
-    } catch (error) {
-      console.error('[claw-memory] Ollama unreachable:', error);
+      const sanitized = prompt.replace(/'/g, "'\\''");
+      const result = execSync(
+        `${this.qmdPath} generate '${sanitized}' --max-tokens 512`,
+        { encoding: 'utf-8', timeout: 60000 }
+      );
+      return result.trim() || null;
+    } catch {
       return null;
     }
   }
 }
 
 /**
- * Create an embedding provider based on config.
+ * Create an embedding provider. Only QMD supported.
  */
 export function createEmbeddingProvider(
-  type: 'qmd' | 'ollama' | 'none',
-  options?: {
-    qmdPath?: string;
-    ollamaUrl?: string;
-    ollamaModel?: string;
-    dimensions?: number;
-  }
-): EmbeddingProvider | null {
-  switch (type) {
-    case 'qmd':
-      return new QmdEmbeddingProvider(options?.qmdPath);
-    case 'ollama':
-      return new OllamaEmbeddingProvider(
-        options?.ollamaUrl,
-        options?.ollamaModel,
-        options?.dimensions
-      );
-    case 'none':
-      return null;
-  }
+  qmdPath?: string
+): EmbeddingProvider {
+  return new QmdEmbeddingProvider(qmdPath);
+}
+
+/**
+ * Create a text generator. Only QMD supported.
+ */
+export function createTextGenerator(
+  qmdPath?: string
+): TextGenerator {
+  return new QmdTextGenerator(qmdPath);
 }

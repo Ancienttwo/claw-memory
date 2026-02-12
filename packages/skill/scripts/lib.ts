@@ -1,13 +1,13 @@
 import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { ClawMemoryDB, createEmbeddingProvider } from '@claw-memory/core';
+import { ClawMemoryDB, createEmbeddingProvider, createTextGenerator } from '@claw-memory/core';
 
 let _db: ClawMemoryDB | null = null;
 
 /**
  * Get or create the shared DB instance.
- * Reads config from environment variables.
+ * Uses QMD for both embedding and text generation.
  */
 export function getDB(): ClawMemoryDB {
   if (_db) return _db;
@@ -15,19 +15,15 @@ export function getDB(): ClawMemoryDB {
   const defaultDir = join(homedir(), '.claw-memory');
   const dbPath = process.env.CLAW_MEMORY_DB ?? join(defaultDir, 'claw-memory.db');
 
-  // Ensure directory exists
   const dir = dbPath.substring(0, dbPath.lastIndexOf('/'));
   mkdirSync(dir, { recursive: true });
 
-  const providerType = (process.env.CLAW_MEMORY_EMBEDDING ?? 'qmd') as 'qmd' | 'ollama' | 'none';
-  const embedding = createEmbeddingProvider(providerType, {
-    qmdPath: process.env.QMD_PATH,
-    ollamaUrl: process.env.OLLAMA_URL,
-    ollamaModel: process.env.OLLAMA_MODEL,
-  });
+  const qmdPath = process.env.QMD_PATH;
+  const embedding = createEmbeddingProvider(qmdPath);
+  const textGen = createTextGenerator(qmdPath);
+  const dimensions = embedding.dimensions;
 
-  const dimensions = embedding?.dimensions ?? 768;
-  _db = new ClawMemoryDB(dbPath, embedding, dimensions);
+  _db = new ClawMemoryDB(dbPath, embedding, dimensions, textGen);
   return _db;
 }
 

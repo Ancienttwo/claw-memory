@@ -100,22 +100,34 @@ export interface EmbeddingProvider {
   dimensions: number;
 }
 
-// Config
+// Text generation provider interface (for consolidation/extraction)
+export interface TextGenerator {
+  generate(prompt: string): Promise<string | null>;
+}
+
+// Consolidation result
+export interface ConsolidationResult {
+  clusters_found: number;
+  memories_merged: number;
+  new_memories_created: number;
+}
+
+// Session extraction result
+export interface ExtractionResult {
+  facts_extracted: number;
+  memories_created: number;
+  skipped_duplicates: number;
+}
+
+// Config — QMD only, no Ollama
 export interface ClawMemoryConfig {
   dbPath: string;
-  embeddingProvider?: 'qmd' | 'ollama' | 'none';
-  ollamaUrl?: string;
-  ollamaModel?: string;
   qmdPath?: string;
-  embeddingDimensions?: number;
   deduplicationThreshold?: number;
 }
 
 export const DEFAULT_CONFIG: ClawMemoryConfig = {
   dbPath: '',
-  embeddingProvider: 'qmd',
-  ollamaUrl: 'http://127.0.0.1:11434',
-  ollamaModel: 'nomic-embed-text',
-  embeddingDimensions: 768,
+  qmdPath: 'qmd',
   deduplicationThreshold: 0.92,
 };

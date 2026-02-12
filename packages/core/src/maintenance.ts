@@ -1,15 +1,21 @@
 import type { ClawMemoryDB } from './db.js';
 
 let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+let consolidationTimer: ReturnType<typeof setInterval> | null = null;
 
 /**
  * Start periodic maintenance.
- * Runs every `intervalMs` (default: 6 hours).
+ * - Basic maintenance (decay/archive/purge): every `intervalMs` (default: 6 hours)
+ * - Consolidation (cluster & merge): every `consolidationIntervalMs` (default: 24 hours)
  */
-export function startMaintenance(db: ClawMemoryDB, intervalMs = 6 * 60 * 60 * 1000): void {
+export function startMaintenance(
+  db: ClawMemoryDB,
+  intervalMs = 6 * 60 * 60 * 1000,
+  consolidationIntervalMs = 24 * 60 * 60 * 1000
+): void {
   if (maintenanceTimer) return;
 
-  // Run once on startup (delayed by 30s to not block init)
+  // Basic maintenance: run once on startup (delayed 30s), then periodic
   setTimeout(() => {
     try {
       const result = db.runMaintenance();
@@ -27,14 +33,37 @@ export function startMaintenance(db: ClawMemoryDB, intervalMs = 6 * 60 * 60 * 10
       console.error('[claw-memory] Maintenance error:', err);
     }
   }, intervalMs);
+
+  // Consolidation: run once on startup (delayed 2min), then periodic
+  setTimeout(async () => {
+    try {
+      const result = await db.consolidate();
+      console.error(`[claw-memory] Consolidation complete: ${JSON.stringify(result)}`);
+    } catch (err) {
+      console.error('[claw-memory] Consolidation error:', err);
+    }
+  }, 2 * 60 * 1000);
+
+  consolidationTimer = setInterval(async () => {
+    try {
+      const result = await db.consolidate();
+      console.error(`[claw-memory] Consolidation complete: ${JSON.stringify(result)}`);
+    } catch (err) {
+      console.error('[claw-memory] Consolidation error:', err);
+    }
+  }, consolidationIntervalMs);
 }
 
 /**
- * Stop periodic maintenance.
+ * Stop all periodic maintenance.
  */
 export function stopMaintenance(): void {
   if (maintenanceTimer) {
     clearInterval(maintenanceTimer);
     maintenanceTimer = null;
+  }
+  if (consolidationTimer) {
+    clearInterval(consolidationTimer);
+    consolidationTimer = null;
   }
 }

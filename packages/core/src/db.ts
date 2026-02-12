@@ -10,6 +10,9 @@ import type {
   MemorySearchResult,
   DecisionSearchResult,
   EmbeddingProvider,
+  TextGenerator,
+  ConsolidationResult,
+  ExtractionResult,
 } from './types.js';
 
 // Schema SQL
@@ -113,12 +116,14 @@ CREATE TABLE IF NOT EXISTS maintenance_log (
 export class ClawMemoryDB {
   private db: Database.Database;
   private embedding: EmbeddingProvider | null;
+  private textGen: TextGenerator | null;
   private vecEnabled = false;
   private dimensions: number;
 
-  constructor(dbPath: string, embedding: EmbeddingProvider | null, dimensions = 768) {
+  constructor(dbPath: string, embedding: EmbeddingProvider | null, dimensions = 768, textGen: TextGenerator | null = null) {
     this.db = new Database(dbPath);
     this.embedding = embedding;
+    this.textGen = textGen;
     this.dimensions = dimensions;
 
     // Enable WAL mode for better concurrent performance
@@ -498,6 +503,283 @@ export class ClawMemoryDB {
     `).run(JSON.stringify({ deduped, decayed, archived, purged: toPurge.length }));
 
     return { deduped, decayed, archived };
+  }
+
+  // ============================================================
+  // Consolidation: cluster similar memories → merge into refined long-term memories
+  // ============================================================
+
+  async consolidate(similarityThreshold = 0.85, minClusterSize = 3): Promise<ConsolidationResult> {
+    let clusters_found = 0;
+    let memories_merged = 0;
+    let new_memories_created = 0;
+
+    if (!this.vecEnabled || !this.embedding) {
+      return { clusters_found, memories_merged, new_memories_created };
+    }
+
+    // Get all active memories
+    const allMemories = this.db.prepare(`
+      SELECT * FROM memories WHERE is_archived = 0 ORDER BY importance DESC
+    `).all() as any[];
+
+    if (allMemories.length < minClusterSize) {
+      return { clusters_found, memories_merged, new_memories_created };
+    }
+
+    // Find clusters: for each memory, find similar ones
+    const processed = new Set<string>();
+    const clusters: Memory[][] = [];
+
+    for (const row of allMemories) {
+      if (processed.has(row.id)) continue;
+
+      const vec = await this.embedding.generate(row.content);
+      if (!vec) continue;
+
+      const similar = this.vectorSearchMemories(vec, 10);
+      // Filter to those above threshold and not yet processed
+      const cluster = similar.filter(s =>
+        s.distance !== undefined &&
+        s.distance < (1 - similarityThreshold) &&
+        !processed.has(s.id)
+      );
+
+      if (cluster.length >= minClusterSize) {
+        clusters.push(cluster);
+        for (const m of cluster) processed.add(m.id);
+        clusters_found++;
+      }
+    }
+
+    // Merge each cluster
+    for (const cluster of clusters) {
+      const merged = await this.mergeCluster(cluster);
+      if (merged) {
+        memories_merged += cluster.length;
+        new_memories_created++;
+      }
+    }
+
+    // Log consolidation
+    this.db.prepare(`
+      INSERT INTO maintenance_log (task, details)
+      VALUES ('consolidation', ?)
+    `).run(JSON.stringify({ clusters_found, memories_merged, new_memories_created }));
+
+    return { clusters_found, memories_merged, new_memories_created };
+  }
+
+  private async mergeCluster(cluster: Memory[]): Promise<boolean> {
+    if (cluster.length === 0) return false;
+
+    // Sort by importance DESC, then confidence DESC
+    cluster.sort((a, b) => (b.importance - a.importance) || (b.confidence - a.confidence));
+    const primary = cluster[0];
+    const others = cluster.slice(1);
+
+    // Collect all unique content pieces
+    const allContents = cluster.map(m => m.content);
+
+    // Try LLM-based merging first
+    let mergedContent: string | null = null;
+    if (this.textGen) {
+      const prompt = `Consolidate these related memories into one concise statement that captures all key information. Output ONLY the merged statement, nothing else.\n\nMemories:\n${allContents.map((c, i) => `${i + 1}. ${c}`).join('\n')}`;
+      mergedContent = await this.textGen.generate(prompt);
+    }
+
+    // Fallback: template-based merge
+    if (!mergedContent) {
+      if (allContents.length <= 3) {
+        mergedContent = allContents.join('; ');
+      } else {
+        // Keep primary content, append unique details from others
+        const primaryWords = new Set(primary.content.toLowerCase().split(/\s+/));
+        const extras: string[] = [];
+        for (const other of others) {
+          const otherWords = other.content.toLowerCase().split(/\s+/);
+          const hasNewInfo = otherWords.some(w => w.length > 3 && !primaryWords.has(w));
+          if (hasNewInfo) extras.push(other.content);
+        }
+        mergedContent = extras.length > 0
+          ? `${primary.content}. Also: ${extras.join('; ')}`
+          : primary.content;
+      }
+    }
+
+    // Collect all tags
+    const allTags = [...new Set(cluster.flatMap(m => m.tags))];
+    const maxImportance = Math.max(...cluster.map(m => m.importance));
+    const maxConfidence = Math.min(1.0, Math.max(...cluster.map(m => m.confidence)) + 0.1);
+
+    // Delete old memories (and their vectors)
+    for (const m of cluster) {
+      if (this.vecEnabled) {
+        this.db.prepare('DELETE FROM memory_vecs WHERE id = ?').run(m.id);
+      }
+      this.db.prepare('DELETE FROM memories WHERE id = ?').run(m.id);
+    }
+
+    // Insert merged memory
+    const newId = randomUUID();
+    this.db.prepare(`
+      INSERT INTO memories (id, content, category, confidence, importance, source, tags, access_count)
+      VALUES (?, ?, ?, ?, ?, 'inferred', ?, ?)
+    `).run(
+      newId, mergedContent, primary.category, maxConfidence, maxImportance,
+      JSON.stringify(allTags), cluster.reduce((sum, m) => sum + m.access_count, 0)
+    );
+
+    // Generate and store new vector
+    const vec = await this.embedding?.generate(mergedContent) ?? null;
+    if (vec && this.vecEnabled) {
+      this.db.prepare('INSERT INTO memory_vecs (id, embedding) VALUES (?, ?)').run(
+        newId, Buffer.from(vec.buffer)
+      );
+    }
+
+    return true;
+  }
+
+  // ============================================================
+  // Session Extraction: parse conversation JSONL → extract facts as memories
+  // ============================================================
+
+  async extractFromSession(sessionPath: string): Promise<ExtractionResult> {
+    const { readFileSync } = await import('node:fs');
+    let facts_extracted = 0;
+    let memories_created = 0;
+    let skipped_duplicates = 0;
+
+    let lines: string[];
+    try {
+      const content = readFileSync(sessionPath, 'utf-8');
+      lines = content.split('\n').filter(l => l.trim());
+    } catch {
+      return { facts_extracted, memories_created, skipped_duplicates };
+    }
+
+    // Extract user messages from JSONL
+    const userStatements: string[] = [];
+    for (const line of lines) {
+      try {
+        const entry = JSON.parse(line);
+        if (entry.role === 'user' && typeof entry.content === 'string') {
+          userStatements.push(entry.content);
+        }
+        // Also handle array content format
+        if (entry.role === 'user' && Array.isArray(entry.content)) {
+          for (const block of entry.content) {
+            if (block.type === 'text' && typeof block.text === 'string') {
+              userStatements.push(block.text);
+            }
+          }
+        }
+      } catch {
+        // Skip unparseable lines
+      }
+    }
+
+    if (userStatements.length === 0) {
+      return { facts_extracted, memories_created, skipped_duplicates };
+    }
+
+    // Try LLM-based extraction
+    if (this.textGen) {
+      const sample = userStatements.slice(0, 30).join('\n');
+      const prompt = `Extract key facts, preferences, and instructions from these user messages. Output each fact on a separate line, prefixed with its category in brackets. Only include durable facts worth remembering long-term. Skip greetings, questions, and transient conversation.
+
+Categories: [fact] [preference] [instruction] [entity]
+
+Messages:
+${sample}
+
+Extracted facts:`;
+
+      const result = await this.textGen.generate(prompt);
+      if (result) {
+        const factLines = result.split('\n').filter(l => l.trim().startsWith('['));
+        for (const factLine of factLines) {
+          const categoryMatch = factLine.match(/^\[(\w+)\]\s*(.+)/);
+          if (!categoryMatch) continue;
+
+          const category = categoryMatch[1] as MemoryCategory;
+          const content = categoryMatch[2].trim();
+          if (!content || content.length < 5) continue;
+
+          facts_extracted++;
+          const { deduplicated } = await this.remember(content, category, [], 5, 'extracted');
+          if (deduplicated) {
+            skipped_duplicates++;
+          } else {
+            memories_created++;
+          }
+        }
+      }
+    }
+
+    // Heuristic extraction (always runs as supplement)
+    const heuristicFacts = this.heuristicExtract(userStatements);
+    for (const { content, category } of heuristicFacts) {
+      facts_extracted++;
+      const { deduplicated } = await this.remember(content, category, [], 4, 'extracted');
+      if (deduplicated) {
+        skipped_duplicates++;
+      } else {
+        memories_created++;
+      }
+    }
+
+    // Log extraction
+    this.db.prepare(`
+      INSERT INTO maintenance_log (task, details)
+      VALUES ('extraction', ?)
+    `).run(JSON.stringify({ session: sessionPath, facts_extracted, memories_created, skipped_duplicates }));
+
+    return { facts_extracted, memories_created, skipped_duplicates };
+  }
+
+  private heuristicExtract(statements: string[]): Array<{ content: string; category: MemoryCategory }> {
+    const results: Array<{ content: string; category: MemoryCategory }> = [];
+    const seen = new Set<string>();
+
+    // Patterns that indicate durable facts
+    const patterns: Array<{ regex: RegExp; category: MemoryCategory; transform: (match: RegExpMatchArray, full: string) => string }> = [
+      // Identity patterns: "I'm X", "my name is X", "I am X"
+      { regex: /(?:my name is|i'?m called|i am)\s+(\w[\w\s]{1,30})/i, category: 'entity', transform: (m) => `User's name is ${m[1].trim()}` },
+      // Work patterns: "I work at X", "I'm a X"
+      { regex: /i (?:work at|work for|am at)\s+(.{3,40})/i, category: 'fact', transform: (m) => `User works at ${m[1].trim()}` },
+      { regex: /i'?m an?\s+([\w\s]{3,30}?)(?:\s+at|\s+for|\.|,|$)/i, category: 'fact', transform: (m) => `User is a ${m[1].trim()}` },
+      // Preference patterns: "I prefer X", "I like X", "I use X"
+      { regex: /i (?:prefer|like|love|enjoy|use|always use)\s+(.{3,60})/i, category: 'preference', transform: (m) => `User prefers ${m[1].trim()}` },
+      // Don't patterns: "don't X", "never X", "stop X"
+      { regex: /(?:don'?t|never|stop|avoid)\s+(.{5,60})/i, category: 'instruction', transform: (_, full) => `User instruction: ${full.trim()}` },
+      // Timezone/location: "my timezone is", "I'm in"
+      { regex: /(?:my timezone is|i'?m in|i live in|based in)\s+(.{2,40})/i, category: 'fact', transform: (m) => `User is based in ${m[1].trim()}` },
+      // Language preference
+      { regex: /(?:speak|write in|use)\s+(chinese|english|japanese|korean|spanish|french|german|中文|英文)/i, category: 'preference', transform: (m) => `User prefers ${m[1].trim()} language` },
+    ];
+
+    for (const stmt of statements) {
+      // Skip very short or very long statements (likely not facts)
+      if (stmt.length < 10 || stmt.length > 500) continue;
+      // Skip questions
+      if (stmt.trim().endsWith('?')) continue;
+
+      for (const { regex, category, transform } of patterns) {
+        const match = stmt.match(regex);
+        if (match) {
+          const fact = transform(match, stmt);
+          const key = fact.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            results.push({ content: fact, category });
+          }
+        }
+      }
+    }
+
+    return results;
   }
 
   // ============================================================
