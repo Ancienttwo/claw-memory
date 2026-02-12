@@ -1,0 +1,19 @@
+{
+  "name": "claw-memory",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "build:core": "npm run build -w packages/core",
+    "build:skill": "npm run build -w packages/skill",
+    "build:mcp": "npm run build -w packages/mcp-server",
+    "clean": "rm -rf packages/*/dist"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
